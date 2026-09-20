@@ -116,6 +116,49 @@ idf.py -p COM15 flash monitor
 请将 `COM15` 改为设备实际串口。工程首次构建会通过组件管理器下载 LVGL 9.3.0、
 `esp_lcd_axs15231b` 2.1.0 和兼容的 `esp_codec_dev` 1.x。
 
+### 一键编译与分发
+
+Windows 用户安装 ESP-IDF 5.4 或更新版本后，可以直接双击根目录下的
+`build-release.cmd`，也可以在 PowerShell 中执行：
+
+```powershell
+.\tools\build-release.ps1
+```
+
+脚本会自动编译工程，在 `dist` 目录生成 ZIP 分发包，并生成一个可从 `0x0`
+地址直接烧录的完整固件：
+
+```text
+dist/HomeworkTimer-版本/HomeworkTimer-版本-full.bin
+```
+
+如需在编译完成后直接烧录到设备：
+
+```powershell
+.\tools\build-release.ps1 -Flash -Port COM16
+```
+
+如果存在 `main/weather_private.h`，生成的固件会包含其中的和风天气凭据。此类固件
+只适合私下分享，不应作为公开 Release 上传；公开构建前应移除私有天气配置。
+
+### 不安装开发环境，使用浏览器烧录
+
+不需要为本项目单独安装 VS Code 或 Arduino IDE。让使用者下载上述
+`HomeworkTimer-版本-full.bin`，然后使用 Chrome 或 Edge 打开乐鑫官方
+[ESP Launchpad](https://espressif.github.io/esp-launchpad/)：
+
+1. 用 USB 连接设备并点击页面顶部的 **Connect**。
+2. 在自定义固件区域选择 `HomeworkTimer-版本-full.bin`。
+3. 将烧录地址设为 `0x0`，然后点击 **Program**。
+4. 烧录完成后重启设备；如果连接失败，可按住 BOOT、短按 RESET 后重试。
+
+ESP Launchpad 使用浏览器的 Web Serial 接口，因此应通过 HTTPS 页面在桌面版
+Chrome 或 Edge 中使用。完整 BIN 已包含 bootloader、分区表和应用程序，使用者
+不需要分别填写三个烧录地址。
+
+本项目是 ESP-IDF/CMake 工程，不能作为 Arduino `.ino` 工程直接在 Arduino IDE
+中编译；若只是安装和使用固件，浏览器烧录完整 BIN 比移植到 Arduino 更简单。
+
 ## 后续扩展建议
 
 - 把课程表改为可在屏幕或局域网页面编辑

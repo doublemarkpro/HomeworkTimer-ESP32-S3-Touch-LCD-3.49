@@ -45,6 +45,7 @@ static lv_point_t s_last_touch_point;
 #define TOUCH_RELEASE_STABLE_US 250000
 #define TOUCH_GESTURE_RELEASE_STABLE_US 40000
 #define TOUCH_I2C_TIMEOUT_MS 15
+#define DISPLAY_PERF_LOG_FRAMES 120
 
 static const axs15231b_lcd_init_cmd_t s_lcd_init_commands[] = {
     {0x11, (uint8_t[]){0x00}, 0, 100},
@@ -63,40 +64,153 @@ static bool lcd_transfer_done(esp_lcd_panel_io_handle_t panel_io,
     return task_woken == pdTRUE;
 }
 
+/* The display is physically 172 x 640 while LVGL draws a 640 x 172 frame.
+ * Rotating the complete frame into a second PSRAM buffer costs about 64 ms on
+ * the ESP32-S3. Build one physical DMA strip at a time instead: this keeps the
+ * same proven panel addressing while avoiding a 220 KB PSRAM write and read.
+ * RGB565 byte order is converted in the same pass. */
+static void rotate_swap_270_strip(const uint16_t *source, uint16_t *destination,
+                                  int first_physical_line, int physical_line_count)
+{
+    const int source_width = BOARD_LCD_HEIGHT;
+    const int source_height = BOARD_LCD_WIDTH;
+
+    /* Read each source row contiguously so the 32-byte PSRAM cache lines are
+     * fully used. The transposed writes land in fast internal DMA memory. */
+    for (int source_y = 0; source_y < source_height; ++source_y) {
+        const uint16_t *source_pixel =
+            source + source_y * source_width + first_physical_line;
+        uint16_t *destination_pixel = destination + (source_height - source_y - 1);
+        for (int line = 0; line < physical_line_count; ++line) {
+            *destination_pixel = __builtin_bswap16(*source_pixel++);
+            destination_pixel += source_height;
+        }
+    }
+}
+
 static void lvgl_flush(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
+    static int64_t previous_flush_start_us;
+    static uint64_t total_active_period_us;
+    static uint64_t total_swap_us;
+    static uint64_t total_rotate_us;
+    static uint64_t total_transfer_us;
+    static uint32_t measured_frames;
+    static uint32_t active_period_samples;
+
+    const int64_t flush_start_us = esp_timer_get_time();
+    if (previous_flush_start_us != 0) {
+        const int64_t period_us = flush_start_us - previous_flush_start_us;
+        /* Ignore idle gaps: LVGL only flushes invalidated content, so time
+         * between two unrelated UI updates is not a rendering frame period. */
+        if (period_us <= 100000) {
+            total_active_period_us += period_us;
+            active_period_samples++;
+        }
+    }
+    previous_flush_start_us = flush_start_us;
+
     esp_lcd_panel_handle_t panel = lv_display_get_user_data(display);
-    lv_draw_sw_rgb565_swap(pixels, lv_area_get_width(area) * lv_area_get_height(area));
-
-    lv_area_t physical_area = *area;
     const lv_display_rotation_t rotation = lv_display_get_rotation(display);
-    if (rotation != LV_DISPLAY_ROTATION_0) {
-        const lv_color_format_t format = lv_display_get_color_format(display);
-        lv_display_rotate_area(display, &physical_area);
-        const uint32_t source_stride = lv_draw_buf_width_to_stride(lv_area_get_width(area), format);
-        const uint32_t destination_stride =
-            lv_draw_buf_width_to_stride(lv_area_get_width(&physical_area), format);
-        lv_draw_sw_rotate(pixels, s_rotated_buffer, lv_area_get_width(area), lv_area_get_height(area),
-                          source_stride, destination_stride, rotation, format);
-        pixels = s_rotated_buffer;
-    }
+    const bool direct_strip_rotation = rotation == LV_DISPLAY_ROTATION_270 &&
+                                       lv_area_get_width(area) == BOARD_LCD_HEIGHT &&
+                                       lv_area_get_height(area) == BOARD_LCD_WIDTH;
+    uint64_t swap_elapsed_us = 0;
+    uint64_t rotate_elapsed_us = 0;
+    uint64_t transfer_elapsed_us = 0;
 
-    const int chunk_count = BOARD_FRAME_BUFFER_BYTES / BOARD_DMA_BUFFER_BYTES;
-    const int lines_per_chunk = BOARD_LCD_HEIGHT / chunk_count;
-    const int pixels_per_chunk = BOARD_DMA_BUFFER_BYTES / 2;
-    uint16_t *source = (uint16_t *)pixels;
+    if (direct_strip_rotation) {
+        const int lines_per_chunk = BOARD_DMA_BUFFER_BYTES / (BOARD_LCD_WIDTH * 2);
+        const uint16_t *source = (const uint16_t *)pixels;
 
-    xSemaphoreGive(s_flush_done);
-    for (int chunk = 0; chunk < chunk_count; ++chunk) {
+        xSemaphoreGive(s_flush_done);
+        for (int y1 = 0; y1 < BOARD_LCD_HEIGHT; y1 += lines_per_chunk) {
+            const int line_count =
+                y1 + lines_per_chunk <= BOARD_LCD_HEIGHT ? lines_per_chunk
+                                                          : BOARD_LCD_HEIGHT - y1;
+            int64_t stage_start_us = esp_timer_get_time();
+            xSemaphoreTake(s_flush_done, portMAX_DELAY);
+            transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
+
+            stage_start_us = esp_timer_get_time();
+            rotate_swap_270_strip(source, s_dma_buffer, y1, line_count);
+            rotate_elapsed_us += esp_timer_get_time() - stage_start_us;
+
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_draw_bitmap(
+                panel, 0, y1, BOARD_LCD_WIDTH, y1 + line_count, s_dma_buffer));
+        }
+        const int64_t wait_start_us = esp_timer_get_time();
         xSemaphoreTake(s_flush_done, portMAX_DELAY);
-        memcpy(s_dma_buffer, source, BOARD_DMA_BUFFER_BYTES);
-        const int y1 = chunk * lines_per_chunk;
-        ESP_ERROR_CHECK_WITHOUT_ABORT(
-            esp_lcd_panel_draw_bitmap(panel, 0, y1, BOARD_LCD_WIDTH, y1 + lines_per_chunk,
-                                      s_dma_buffer));
-        source += pixels_per_chunk;
+        transfer_elapsed_us += esp_timer_get_time() - wait_start_us;
+    } else {
+        int64_t stage_start_us = esp_timer_get_time();
+        lv_draw_sw_rgb565_swap(pixels, lv_area_get_width(area) * lv_area_get_height(area));
+        swap_elapsed_us = esp_timer_get_time() - stage_start_us;
+
+        lv_area_t physical_area = *area;
+        stage_start_us = esp_timer_get_time();
+        const lv_color_format_t format = lv_display_get_color_format(display);
+        if (rotation != LV_DISPLAY_ROTATION_0) {
+            lv_display_rotate_area(display, &physical_area);
+            const uint32_t source_stride =
+                lv_draw_buf_width_to_stride(lv_area_get_width(area), format);
+            const uint32_t destination_stride =
+                lv_draw_buf_width_to_stride(lv_area_get_width(&physical_area), format);
+            lv_draw_sw_rotate(pixels, s_rotated_buffer, lv_area_get_width(area),
+                              lv_area_get_height(area), source_stride, destination_stride, rotation,
+                              format);
+            pixels = s_rotated_buffer;
+        }
+        rotate_elapsed_us = esp_timer_get_time() - stage_start_us;
+
+        const int chunk_count = BOARD_FRAME_BUFFER_BYTES / BOARD_DMA_BUFFER_BYTES;
+        const int lines_per_chunk = BOARD_LCD_HEIGHT / chunk_count;
+        const int pixels_per_chunk = BOARD_DMA_BUFFER_BYTES / 2;
+        uint16_t *source = (uint16_t *)pixels;
+
+        xSemaphoreGive(s_flush_done);
+        for (int chunk = 0; chunk < chunk_count; ++chunk) {
+            stage_start_us = esp_timer_get_time();
+            xSemaphoreTake(s_flush_done, portMAX_DELAY);
+            transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
+            memcpy(s_dma_buffer, source, BOARD_DMA_BUFFER_BYTES);
+            const int y1 = chunk * lines_per_chunk;
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_draw_bitmap(
+                panel, 0, y1, BOARD_LCD_WIDTH, y1 + lines_per_chunk, s_dma_buffer));
+            source += pixels_per_chunk;
+        }
+        stage_start_us = esp_timer_get_time();
+        xSemaphoreTake(s_flush_done, portMAX_DELAY);
+        transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
     }
-    xSemaphoreTake(s_flush_done, portMAX_DELAY);
+
+    total_swap_us += swap_elapsed_us;
+    total_rotate_us += rotate_elapsed_us;
+    total_transfer_us += transfer_elapsed_us;
+    measured_frames++;
+    if (measured_frames >= DISPLAY_PERF_LOG_FRAMES) {
+        const uint32_t average_period_us =
+            active_period_samples > 0
+                ? (uint32_t)(total_active_period_us / active_period_samples)
+                : 0;
+        ESP_LOGI(TAG,
+                 "display perf: active %.1f fps (%" PRIu32
+                 " samples), flush %.2f ms (swap %.2f, rotate %.2f, transfer %.2f)",
+                 average_period_us > 0 ? 1000000.0f / average_period_us : 0.0f,
+                 active_period_samples,
+                 (double)(total_swap_us + total_rotate_us + total_transfer_us) /
+                     measured_frames / 1000.0,
+                 (double)total_swap_us / measured_frames / 1000.0,
+                 (double)total_rotate_us / measured_frames / 1000.0,
+                 (double)total_transfer_us / measured_frames / 1000.0);
+        total_active_period_us = 0;
+        total_swap_us = 0;
+        total_rotate_us = 0;
+        total_transfer_us = 0;
+        measured_frames = 0;
+        active_period_samples = 0;
+        previous_flush_start_us = 0;
+    }
     lv_display_flush_ready(display);
 }
 
