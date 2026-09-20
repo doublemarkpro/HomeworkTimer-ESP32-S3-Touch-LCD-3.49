@@ -29,7 +29,7 @@ static SemaphoreHandle_t s_lvgl_mutex;
 static SemaphoreHandle_t s_flush_done;
 static i2c_master_bus_handle_t s_touch_bus;
 static i2c_master_dev_handle_t s_touch_device;
-static uint16_t *s_dma_buffer;
+static uint16_t *s_dma_buffers[2];
 static uint8_t *s_rotated_buffer;
 static int64_t s_last_touch_error_log_us;
 static esp_lcd_panel_handle_t s_panel;
@@ -43,7 +43,7 @@ static int64_t s_touch_missing_since_us;
 static lv_point_t s_last_touch_point;
 
 #define TOUCH_RELEASE_STABLE_US 250000
-#define TOUCH_GESTURE_RELEASE_STABLE_US 40000
+#define TOUCH_GESTURE_RELEASE_STABLE_US 15000
 #define TOUCH_I2C_TIMEOUT_MS 15
 #define DISPLAY_PERF_LOG_FRAMES 120
 
@@ -122,26 +122,36 @@ static void lvgl_flush(lv_display_t *display, const lv_area_t *area, uint8_t *pi
     if (direct_strip_rotation) {
         const int lines_per_chunk = BOARD_DMA_BUFFER_BYTES / (BOARD_LCD_WIDTH * 2);
         const uint16_t *source = (const uint16_t *)pixels;
+        int in_flight = 0;
+        int chunk_index = 0;
 
-        xSemaphoreGive(s_flush_done);
         for (int y1 = 0; y1 < BOARD_LCD_HEIGHT; y1 += lines_per_chunk) {
             const int line_count =
                 y1 + lines_per_chunk <= BOARD_LCD_HEIGHT ? lines_per_chunk
                                                           : BOARD_LCD_HEIGHT - y1;
-            int64_t stage_start_us = esp_timer_get_time();
-            xSemaphoreTake(s_flush_done, portMAX_DELAY);
-            transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
+            if (in_flight == 2) {
+                const int64_t wait_start_us = esp_timer_get_time();
+                xSemaphoreTake(s_flush_done, portMAX_DELAY);
+                transfer_elapsed_us += esp_timer_get_time() - wait_start_us;
+                in_flight--;
+            }
 
-            stage_start_us = esp_timer_get_time();
-            rotate_swap_270_strip(source, s_dma_buffer, y1, line_count);
+            uint16_t *dma_buffer = s_dma_buffers[chunk_index & 1];
+            const int64_t stage_start_us = esp_timer_get_time();
+            rotate_swap_270_strip(source, dma_buffer, y1, line_count);
             rotate_elapsed_us += esp_timer_get_time() - stage_start_us;
 
             ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_draw_bitmap(
-                panel, 0, y1, BOARD_LCD_WIDTH, y1 + line_count, s_dma_buffer));
+                panel, 0, y1, BOARD_LCD_WIDTH, y1 + line_count, dma_buffer));
+            in_flight++;
+            chunk_index++;
         }
-        const int64_t wait_start_us = esp_timer_get_time();
-        xSemaphoreTake(s_flush_done, portMAX_DELAY);
-        transfer_elapsed_us += esp_timer_get_time() - wait_start_us;
+        while (in_flight > 0) {
+            const int64_t wait_start_us = esp_timer_get_time();
+            xSemaphoreTake(s_flush_done, portMAX_DELAY);
+            transfer_elapsed_us += esp_timer_get_time() - wait_start_us;
+            in_flight--;
+        }
     } else {
         int64_t stage_start_us = esp_timer_get_time();
         lv_draw_sw_rgb565_swap(pixels, lv_area_get_width(area) * lv_area_get_height(area));
@@ -167,21 +177,29 @@ static void lvgl_flush(lv_display_t *display, const lv_area_t *area, uint8_t *pi
         const int lines_per_chunk = BOARD_LCD_HEIGHT / chunk_count;
         const int pixels_per_chunk = BOARD_DMA_BUFFER_BYTES / 2;
         uint16_t *source = (uint16_t *)pixels;
+        int in_flight = 0;
 
-        xSemaphoreGive(s_flush_done);
         for (int chunk = 0; chunk < chunk_count; ++chunk) {
+            if (in_flight == 2) {
+                stage_start_us = esp_timer_get_time();
+                xSemaphoreTake(s_flush_done, portMAX_DELAY);
+                transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
+                in_flight--;
+            }
+            uint16_t *dma_buffer = s_dma_buffers[chunk & 1];
+            memcpy(dma_buffer, source, BOARD_DMA_BUFFER_BYTES);
+            const int y1 = chunk * lines_per_chunk;
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_draw_bitmap(
+                panel, 0, y1, BOARD_LCD_WIDTH, y1 + lines_per_chunk, dma_buffer));
+            source += pixels_per_chunk;
+            in_flight++;
+        }
+        while (in_flight > 0) {
             stage_start_us = esp_timer_get_time();
             xSemaphoreTake(s_flush_done, portMAX_DELAY);
             transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
-            memcpy(s_dma_buffer, source, BOARD_DMA_BUFFER_BYTES);
-            const int y1 = chunk * lines_per_chunk;
-            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_draw_bitmap(
-                panel, 0, y1, BOARD_LCD_WIDTH, y1 + lines_per_chunk, s_dma_buffer));
-            source += pixels_per_chunk;
+            in_flight--;
         }
-        stage_start_us = esp_timer_get_time();
-        xSemaphoreTake(s_flush_done, portMAX_DELAY);
-        transfer_elapsed_us += esp_timer_get_time() - stage_start_us;
     }
 
     total_swap_us += swap_elapsed_us;
@@ -217,16 +235,24 @@ static void lvgl_flush(lv_display_t *display, const lv_area_t *area, uint8_t *pi
 static void touch_read(lv_indev_t *input, lv_indev_data_t *data)
 {
     (void)input;
+    /* Match the AXS15231B reference driver exactly: request one 8-byte touch
+     * record, finish that write transaction, then start a separate read.
+     * The controller is noticeably less consistent when the command/read are
+     * combined with a repeated START or when more bytes are clocked than were
+     * requested. Stale/zero samples here feel like a large drag dead zone. */
     static const uint8_t command[11] = {
-        0xB5, 0xAB, 0xA5, 0x5A, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00,
+        0xB5, 0xAB, 0xA5, 0x5A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
     };
-    uint8_t response[32] = {0};
-    const esp_err_t err = i2c_master_transmit_receive(
-        s_touch_device, command, sizeof(command), response, sizeof(response),
-        TOUCH_I2C_TIMEOUT_MS);
+    uint8_t response[8] = {0};
+    esp_err_t err = i2c_master_transmit(s_touch_device, command, sizeof(command),
+                                        TOUCH_I2C_TIMEOUT_MS);
+    if (err == ESP_OK) {
+        err = i2c_master_receive(s_touch_device, response, sizeof(response),
+                                 TOUCH_I2C_TIMEOUT_MS);
+    }
     const int64_t now_us = esp_timer_get_time();
     const bool valid_sample = err == ESP_OK;
-    const bool raw_pressed = valid_sample && response[1] > 0 && response[1] < 5;
+    const bool raw_pressed = valid_sample && response[1] == 1;
 
     if (s_touch_release_gate) {
         /* Screen replacement must never inherit the touch that unlocked it.
@@ -257,7 +283,7 @@ static void touch_read(lv_indev_t *input, lv_indev_data_t *data)
          * finger is still moving. Keep the last real point for a very short
          * interval so LVGL sees one continuous gesture instead of a release,
          * snap-back, and a second press. A genuine release is delayed by only
-         * four 10 ms input samples. */
+         * three 5 ms input samples. */
         if (s_touch_pressed) {
             if (s_touch_missing_since_us == 0) {
                 s_touch_missing_since_us = now_us;
@@ -459,7 +485,8 @@ static esp_err_t init_touch(void)
     const i2c_device_config_t device_config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address = BOARD_TOUCH_I2C_ADDRESS,
-        .scl_speed_hz = 300000,
+        /* 400 kHz is the rate used by Espressif's AXS15231B test app. */
+        .scl_speed_hz = 400000,
     };
     return i2c_master_bus_add_device(s_touch_bus, &device_config, &s_touch_device);
 }
@@ -518,9 +545,13 @@ static esp_err_t init_panel(lv_display_t **lvgl_display)
     uint8_t *frame_a = heap_caps_malloc(BOARD_FRAME_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     uint8_t *frame_b = heap_caps_malloc(BOARD_FRAME_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_rotated_buffer = heap_caps_malloc(BOARD_FRAME_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_dma_buffer = heap_caps_malloc(BOARD_DMA_BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    ESP_RETURN_ON_FALSE(frame_a && frame_b && s_rotated_buffer && s_dma_buffer, ESP_ERR_NO_MEM, TAG,
-                        "display buffers");
+    s_dma_buffers[0] =
+        heap_caps_malloc(BOARD_DMA_BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    s_dma_buffers[1] =
+        heap_caps_malloc(BOARD_DMA_BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    ESP_RETURN_ON_FALSE(frame_a && frame_b && s_rotated_buffer && s_dma_buffers[0] &&
+                            s_dma_buffers[1],
+                        ESP_ERR_NO_MEM, TAG, "display buffers");
     lv_display_set_buffers(display, frame_a, frame_b, BOARD_FRAME_BUFFER_BYTES,
                            LV_DISPLAY_RENDER_MODE_FULL);
     /*
@@ -546,7 +577,7 @@ esp_err_t board_display_init(void)
     ESP_RETURN_ON_ERROR(init_backlight(), TAG, "backlight");
     ESP_RETURN_ON_ERROR(init_touch(), TAG, "touch");
 
-    s_flush_done = xSemaphoreCreateBinary();
+    s_flush_done = xSemaphoreCreateCounting(2, 0);
     ESP_RETURN_ON_FALSE(s_flush_done != NULL, ESP_ERR_NO_MEM, TAG, "flush semaphore");
 
     lv_init();
@@ -558,10 +589,14 @@ esp_err_t board_display_init(void)
     lv_indev_set_type(input, LV_INDEV_TYPE_POINTER);
     lv_indev_set_display(input, display);
     lv_indev_set_read_cb(input, touch_read);
-    lv_timer_set_period(lv_indev_get_read_timer(input), 10);
-    /* Start scrolling after a small deliberate move and make the release
-     * inertia settle quickly on this short, wide screen. */
-    lv_indev_set_scroll_limit(input, 6);
+    /* Poll faster than the display refresh so a fresh coordinate is already
+     * available for the next frame. The transaction is below 1 ms at 400 kHz. */
+    lv_timer_set_period(lv_indev_get_read_timer(input), 5);
+    /* One pixel is the lowest useful threshold: it makes the carousel attach
+     * on the first real coordinate change while still allowing a stationary
+     * press to register as a card click. Zero would turn touch jitter into
+     * accidental scrolling. */
+    lv_indev_set_scroll_limit(input, 1);
     lv_indev_set_scroll_throw(input, 20);
     s_touch_input = input;
 
